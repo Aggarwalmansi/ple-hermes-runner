@@ -1,0 +1,84 @@
+# Runs the official eval/run.py on public dev tasks with Gemma 4 26B self-hosted on the
+# runner (Ollama, CPU), so no task data reaches any hosted model. Manual start only.
+# Logs show numbers only; run outputs are uploaded encrypted (ARTIFACT_KEY).
+name: dev-run
+on:
+  workflow_dispatch:
+    inputs:
+      tasks: {description: "JSON list of dev task ids", default: '["cooling-water-flush-plan","data-center-site-model","data-hall-device-takeoff","data-hall-mep-routing","data-hall-mep-routing-offset","division-26-specifications","eor-review-corrections","fire-test-validation-memo","foundation-strategy","frame-extension-method","heat-rejection-life-cycle-cost","landscape-sheet-revision","lv-cable-sizing","mv-conveyance-study","roof-deck-design","seismic-diaphragm-shear","wind-diaphragm-shear"]'}
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJSON(inputs.tasks) }}
+    env:
+      TASK: ${{ matrix.task }}
+      MODEL_PROXY_URL: http://localhost:11434
+      MODEL_PROXY_KEY: sk-local-only  # dummy; Ollama on this runner needs no key
+      JUDGE_MODEL: gemma-4-26b
+    steps:
+      - name: Free disk, add swap
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+          docker system prune -af --volumes >/dev/null 2>&1 || true
+          sudo fallocate -l 20G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 >/dev/null && sudo swapon /swap2
+          echo "nproc=$(nproc) mem=$(free -g | awk '/Mem/{print $2}')G"
+      - uses: actions/checkout@v4
+        with: {path: runner}
+      - uses: actions/checkout@v4
+        with: {repository: google-research/ple, path: ple}
+      - uses: astral-sh/setup-uv@v5
+      - name: Check secrets are set
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          [ -n "$HF_TOKEN" ] && [ -n "$ARTIFACT_KEY" ] || { echo "HF_TOKEN or ARTIFACT_KEY secret is missing"; exit 1; }
+      - name: Install Harbor
+        run: uv tool install harbor==0.20.0 --with websockets >/dev/null && harbor --version
+      - name: Serve Gemma 4 26B
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh >/dev/null 2>&1
+          sudo systemctl stop ollama 2>/dev/null || true
+          OLLAMA_HOST=0.0.0.0:11434 OLLAMA_CONTEXT_LENGTH=65536 OLLAMA_KEEP_ALIVE=-1 \
+            OLLAMA_NUM_PARALLEL=1 nohup ollama serve > ollama.log 2>&1 &
+          sleep 5
+          ollama pull gemma4:26b >/dev/null 2>&1
+          ollama cp gemma4:26b gemma-4-26b && ollama cp gemma4:26b gemma-4-26b-judge
+      - name: Build entry
+        run: |
+          cp -R runner/entry entry
+          git -C entry init -q -b submission
+          git -C entry add -A
+          git -C entry -c user.name=ci -c user.email=ci@localhost commit -qm entry
+      - name: Dev task (official eval/run.py)
+        working-directory: ple
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set +e
+          uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --out ../run > ../eval.log 2>&1
+          echo "eval exit $?"
+          python3 ../runner/scripts/ci_summary.py ../run/results.json
+          echo "model requests: $(grep -c 'POST' ../ollama.log)"
+      - name: Pack encrypted
+        if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          mkdir -p keep
+          [ -d run ] && tar czf - --exclude='run/tasks' run eval.log ollama.log | \
+            openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out keep/run.tgz.enc
+          ls -la keep
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: art__${{ matrix.task }}
+          path: keep/
+          retention-days: 30
